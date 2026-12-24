@@ -9,6 +9,25 @@ function toInt(str) {
   return digits ? parseInt(digits, 10) : 0;
 }
 
+function cleanText(str) {
+  return String(str || '').replace(/\s+/g, ' ').trim();
+}
+
+async function extractPmhFromFrame(frame) {
+  return frame.evaluate(() => {
+    const rows = Array.from(document.querySelectorAll('table tr'));
+    const out = [];
+    for (const tr of rows) {
+      const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
+      if (tds.length < 3) continue;
+      const ratioIdx = tds.findIndex(c => /\d[\d.,]*\s*\/\s*\d[\d.,]*/.test(c));
+      if (ratioIdx === -1) continue;
+      out.push({ tds, ratioIdx });
+    }
+    return out;
+  }).catch(() => []);
+}
+
 (async () => {
   if (!GAS_SYNC_URL) throw new Error('Thiếu biến môi trường GAS_SYNC_URL');
 
@@ -16,54 +35,74 @@ function toInt(str) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 
   console.log('Đang mở Web App PMH...');
-  await page.goto(PMH_SOURCE_URL, { waitUntil: 'networkidle', timeout: 60000 });
+  await page.goto(PMH_SOURCE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
 
-  // Chờ iframe sandbox của Google Apps Script render bảng thống kê
-  let targetFrame = null;
-  for (let attempt = 0; attempt < 25; attempt++) {
+  let matchedRows = [];
+  let clickedStatsTab = false;
+
+  // Đợi tối đa 45 giây cho đến khi bảng có dòng dữ liệu thật dạng "số / số"
+  for (let attempt = 1; attempt <= 30; attempt++) {
     for (const f of page.frames()) {
-      const count = await f.locator('table tbody tr').count().catch(() => 0);
-      if (count > 0) {
-        targetFrame = f;
+      const found = await extractPmhFromFrame(f);
+      if (found.length > 0) {
+        matchedRows = found;
         break;
       }
+
+      // Sau 4 lần thử (~6s) nếu chưa thấy bảng, tự bấm thử nút/tab "Thống kê" nếu có
+      if (attempt === 4 && !clickedStatsTab) {
+        const statsBtn = f.locator('button, a, [role="tab"]').filter({ hasText: /thống\s*kê/i }).first();
+        if (await statsBtn.count().catch(() => 0)) {
+          console.log('Phát hiện nút/tab Thống kê -> tự động bấm...');
+          await statsBtn.click().catch(() => {});
+          clickedStatsTab = true;
+        }
+      }
     }
-    if (targetFrame) break;
+    if (matchedRows.length > 0) break;
     await page.waitForTimeout(1500);
   }
 
-  if (!targetFrame) {
+  if (matchedRows.length === 0) {
+    console.log('--- THÔNG TIN CHẨN ĐOÁN (KHÔNG THẤY BẢNG PMH) ---');
+    for (const f of page.frames()) {
+      const txt = await f.evaluate(() => (document.body ? document.body.innerText : '').trim().slice(0, 500)).catch(() => '');
+      if (txt) {
+        console.log('Frame URL:', f.url());
+        console.log('Nội dung hiển thị:', txt.replace(/\n+/g, ' | '));
+      }
+    }
     await browser.close();
-    throw new Error('Không tìm thấy bảng Thống kê PMH trong iframe (có thể trang tải chậm hoặc đổi giao diện).');
+    throw new Error('Không đọc được dòng dữ liệu PMH nào sau 45 giây. Xem mục THÔNG TIN CHẨN ĐOÁN ở trên.');
   }
-
-  const rawRows = await targetFrame.evaluate(() => {
-    const tables = Array.from(document.querySelectorAll('table'));
-    const bestTable = tables.sort((a, b) => b.querySelectorAll('tbody tr').length - a.querySelectorAll('tbody tr').length)[0];
-    if (!bestTable) return [];
-    return Array.from(bestTable.querySelectorAll('tbody tr')).map(tr =>
-      Array.from(tr.querySelectorAll('td')).map(td => td.innerText.trim())
-    );
-  });
 
   await browser.close();
 
   const items = [];
-  for (const cols of rawRows) {
-    if (cols.length < 3) continue;
+  for (const row of matchedRows) {
+    const cols = row.tds.map(cleanText);
+    const ratioIdx = row.ratioIdx;
+    const m = cols[ratioIdx].match(/([\d.,]+)\s*\/\s*([\d.,]+)/);
+    if (!m) continue;
+
     const nhom = cols[0] || '';
-    const tenPmh = cols[1] || '';
-    const ratioMatch = (cols[2] || '').match(/([\d.,]+)\s*\/\s*([\d.,]+)/);
-    if (!ratioMatch) continue;
-    const daDung = toInt(ratioMatch[1]);
-    const tong = toInt(ratioMatch[2]);
-    const conLai = cols[4] ? toInt(cols[4]) : Math.max(0, tong - daDung);
-    const trangThai = cols[5] || (conLai <= 0 ? 'Hết phiếu' : 'Còn phiếu');
+    const tenPmh = ratioIdx >= 2 ? cols[1] : (cols[0] || '');
+    const daDung = toInt(m[1]);
+    const tong = toInt(m[2]);
+
+    // Tìm cột "Còn lại" (số nguyên sau cột ratio) và cột "Trạng thái"
+    let conLai = Math.max(0, tong - daDung);
+    let trangThai = conLai <= 0 ? 'Hết phiếu' : 'Còn phiếu';
+    for (let j = ratioIdx + 1; j < cols.length; j++) {
+      if (/^\d[\d.,]*$/.test(cols[j])) conLai = toInt(cols[j]);
+      else if (/phiếu/i.test(cols[j])) trangThai = cols[j];
+    }
+
     items.push({ nhom, tenPmh, daDung, tong, conLai, trangThai });
   }
 
   console.log(`Đã đọc được ${items.length} dòng PMH. Đang đẩy về Google Sheet...`);
-  if (items.length === 0) throw new Error('Danh sách PMH đọc được bị rỗng.');
+  if (items.length === 0) throw new Error('Danh sách PMH sau khi lọc bị rỗng.');
 
   const resp = await fetch(GAS_SYNC_URL, {
     method: 'POST',
