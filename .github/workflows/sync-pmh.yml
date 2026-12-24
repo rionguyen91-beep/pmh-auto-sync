@@ -1,0 +1,21 @@
+name: Auto Sync PMH Stats
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install playwright && npx playwright install chromium
+      - name: Run PMH Sync
+        env:
+          GAS_SYNC_URL: ${{ secrets.GAS_SYNC_URL }}
+          PMH_SYNC_SECRET: ${{ secrets.PMH_SYNC_SECRET }}
+        run: node sync_pmh.js
