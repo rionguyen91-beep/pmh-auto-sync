@@ -1,12 +1,19 @@
 name: Auto Sync PMH Stats
+
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # Chạy mỗi 10 phút trong khung giờ 8h00 - 22h50 giờ VN (1h - 15h UTC)
+    - cron: '*/10 6-23 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: pmh-sync
+  cancel-in-progress: true
 
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
